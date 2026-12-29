@@ -49,6 +49,7 @@ module.exports = function (RED) {
         const node = this;
         node.users = {};
         node.lastCreate = {}; // cached create payloads, replayed on MQTT reconnect
+        node.created = {}; // ids whose create the firmware has acknowledged
         node.everConnected = false;
         // Config node state
         node.host = config.host;
@@ -125,6 +126,7 @@ module.exports = function (RED) {
             Node.code = -1;
             Node.status({ fill: "yellow", shape: "ring", text: "node-red:common.status.connecting" });
             node.lastCreate[Node.id] = create;
+            node.created[Node.id] = false;
             node.request(Node.id, "create", create);
         };
 
@@ -135,6 +137,7 @@ module.exports = function (RED) {
             node.request(Node.id, "destroy", destroy, done);
             delete node.users[Node.id];
             delete node.lastCreate[Node.id];
+            delete node.created[Node.id];
             if (node.createRetry[Node.id]) {
                 clearTimeout(node.createRetry[Node.id]);
                 delete node.createRetry[Node.id];
@@ -211,6 +214,9 @@ module.exports = function (RED) {
                                         clearTimeout(node.createRetry[id]);
                                         delete node.createRetry[id];
                                     }
+                                    if (payload.code == 0) {
+                                        node.created[id] = true;
+                                    }
                                     if (payload.code != 0 && String(payload.data).indexOf("restarting") !== -1) {
                                         // the firmware service is restarting (e.g. a resolution
                                         // mode switch); the broker stays up so no reconnect event
@@ -218,20 +224,27 @@ module.exports = function (RED) {
                                         node.scheduleCreateReplay(20000);
                                     }
                                 }
+                                // MA_EEXIST on a create for a node the firmware already acknowledged:
+                                // the broker or Node-RED reconnected, the cached create was replayed
+                                // and the firmware node is still there. That is the healthy state
+                                // after a reconnect, so treat it as connected instead of surfacing
+                                // "Node already exists". A node that was never created keeps the
+                                // error (e.g. a second singleton such as a second camera).
+                                const alreadyThere = payload.name === "create" && payload.code == 11 && node.created[id];
                                 if (payload.name === "enabled") {
                                     if (payload.data === true) {
                                         node.users[id].status({ fill: "blue", shape: "dot", text: "running" });
                                     } else {
                                         node.users[id].status({ fill: "gray", shape: "dot", text: "idle" });
                                     }
-                                } else if (payload.code == 0) {
+                                } else if (payload.code == 0 || alreadyThere) {
                                     if (node.users[id].code != 0) {
                                         node.users[id].status({ fill: "green", shape: "ring", text: "node-red:common.status.connected" });
                                     }
                                 } else {
                                     node.users[id].status({ fill: "red", shape: "ring", text: payload.data });
                                 }
-                                node.users[id].code = payload.code;
+                                node.users[id].code = alreadyThere ? 0 : payload.code;
                                 const msg = {
                                     payload: payload,
                                 };
